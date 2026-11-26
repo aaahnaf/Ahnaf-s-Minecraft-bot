@@ -7,7 +7,7 @@
   },
   "server": {
     "ip": "bffserver.falix.gg",
-    "port": 21337,
+    "port": 19132,
     "version": "",
     "try-creative": false
   },

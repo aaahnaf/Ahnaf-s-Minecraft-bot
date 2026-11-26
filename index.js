@@ -1,5 +1,18 @@
 "use strict";
 
+// Run as a supervised pair: this file first starts a tiny supervisor, which
+// forks THIS file again as the worker (BOT_WORKER=1). If the worker ever crashes,
+// runs out of memory or hangs, the supervisor restarts it. Set NO_SUPERVISOR=1 to
+// run everything in a single process instead.
+if (
+  require.main === module &&
+  process.env.BOT_WORKER !== "1" &&
+  process.env.NO_SUPERVISOR !== "1"
+) {
+  require("./supervisor").run(__filename);
+  return;
+}
+
 const { addLog, getLogs } = require("./logger");
 const mineflayer = require("mineflayer");
 const { Movements, pathfinder, goals } = require("mineflayer-pathfinder");
@@ -14,7 +27,7 @@ const https = require("https");
 // ============================================================
 const app = express();
 app.use(express.json());
-const PORT = process.env.PORT || 5000;
+const PORT = Number(process.env.PORT) || 5000; // Number(): "5000" + 1 would be "50001"
 
 // Bot state tracking
 let botState = {
@@ -224,7 +237,21 @@ app.get('/', (req, res) => {
               icon.textContent  = online ? '✓' : '✗';
               label.className   = 'status-label '   + (online ? 'online' : 'offline');
               label.textContent = online ? 'Connected' : 'Disconnected';
-              detail.textContent = online ? 'Bot is active on the server' : 'Attempting to reconnect';
+
+              // Show the real manager state: connecting / reconnecting (with countdown) / stopped
+              var detailText = 'Attempting to reconnect';
+              if (!online) {
+                if (data.state === 'CONNECTING') detailText = 'Connecting to server…';
+                else if (data.state === 'WAITING_TO_RECONNECT' && data.nextRetryIn) {
+                  var secs = Math.max(0, Math.round((data.nextRetryIn - Date.now()) / 1000));
+                  detailText = 'Reconnecting in ' + secs + 's (attempt #' + (data.reconnectAttempts || 0) + ')';
+                }
+                else if (data.state === 'STOPPED') detailText = 'Manually stopped — press Start bot';
+                if (data.lastDisconnectReason) detailText += ' · Last: ' + String(data.lastDisconnectReason).slice(0, 80);
+              } else {
+                detailText = 'Bot is active on the server';
+              }
+              detail.textContent = detailText;
 
               document.getElementById('uptime-text').textContent = formatUptime(data.uptime);
 
@@ -464,14 +491,36 @@ app.get("/tutorial", (req, res) => {
 });
 
 app.get("/health", (req, res) => {
-  res.json({
-    status: botState.connected ? "connected" : "disconnected",
-    uptime: Math.floor((Date.now() - botState.startTime) / 1000),
-    coords: bot && bot.entity ? bot.entity.position : null,
-    lastActivity: botState.lastActivity,
-    reconnectAttempts: botState.reconnectAttempts,
-    memoryUsage: process.memoryUsage().heapUsed / 1024 / 1024,
-  });
+  // FIX: report the REAL Minecraft connection state from the authoritative
+  // manager — not merely that Express is running. Distinguishes CONNECTING /
+  // ONLINE / WAITING_TO_RECONNECT / STOPPED / SHUTTING_DOWN, uses session
+  // uptime (time since spawn), and includes reconnect diagnostics.
+  try {
+    const st = manager.getStatus();
+    const statusMap = {
+      ONLINE: "connected",
+      CONNECTING: "connecting",
+      WAITING_TO_RECONNECT: "reconnecting",
+      STOPPED: "stopped",
+      SHUTTING_DOWN: "shutting_down",
+    };
+    res.json({
+      status: statusMap[st.state] || "disconnected",
+      state: st.state,
+      connected: st.connected,
+      // Uptime = current Minecraft session, not Node process uptime
+      uptime: st.sessionUptimeSec,
+      coords: bot && bot.entity ? bot.entity.position : null,
+      lastActivity: botState.lastActivity,
+      reconnectAttempts: st.attempt,
+      nextRetryIn: st.nextRetryIn,
+      lastDisconnectReason: st.lastDisconnectReason,
+      lastDisconnectTime: st.lastDisconnectTime,
+      memoryUsage: process.memoryUsage().heapUsed / 1024 / 1024,
+    });
+  } catch (err) {
+    res.status(500).json({ status: "error", msg: err.message });
+  }
 });
 
 app.get("/ping", (req, res) => res.send("pong"));
@@ -973,32 +1022,41 @@ app.get("/logs", (req, res) => {
   `);
 });
 
-let botRunning = true;
-
+// FIX: the dashboard controls now drive the authoritative ConnectionManager.
+// The old code called a non-existent createBot() on /start (ReferenceError ->
+// uncaughtException) and did a raw bot.end() on /stop that bypassed the
+// manager's state machine. manager.start()/stop() are idempotent and can never
+// spawn duplicate instances or leave orphan reconnect timers.
 app.post("/start", (req, res) => {
-  if (botRunning) return res.json({ success: false, msg: "Already running" });
-
-  botRunning = true;
-  createBot();
-  addLog("[Control] Bot started");
-
-  res.json({ success: true });
+  try {
+    if (manager.state === STATES.SHUTTING_DOWN) {
+      return res.json({ success: false, msg: "Process is shutting down." });
+    }
+    if (manager.state === STATES.CONNECTING || manager.state === STATES.ONLINE) {
+      return res.json({ success: false, msg: "Already running" });
+    }
+    manager.start(); // also cancels any pending retry timer before connecting
+    addLog("[Control] Bot started");
+    res.json({ success: true, state: manager.state });
+  } catch (err) {
+    addLog(`[Control] Start error: ${err.message}`, "error");
+    res.status(500).json({ success: false, msg: err.message });
+  }
 });
 
 app.post("/stop", (req, res) => {
-  if (!botRunning) return res.json({ success: false, msg: "Already stopped" });
-
-  botRunning = false;
-
-  if (bot) {
-    bot.end();
-    bot = null;
+  try {
+    if (manager.state === STATES.STOPPED) {
+      return res.json({ success: false, msg: "Already stopped" });
+    }
+    manager.stop(); // disconnects current bot AND cancels all reconnect timers
+    clearAllIntervals();
+    addLog("[Control] Bot stopped");
+    res.json({ success: true, state: manager.state });
+  } catch (err) {
+    addLog(`[Control] Stop error: ${err.message}`, "error");
+    res.status(500).json({ success: false, msg: err.message });
   }
-
-  clearAllIntervals();
-  addLog("[Control] Bot stopped");
-
-  res.json({ success: true });
 });
 
 app.post("/command", express.json(), (req, res) => {
@@ -1065,10 +1123,12 @@ app.post("/command", express.json(), (req, res) => {
 const server = app.listen(PORT, "0.0.0.0", () => {
   addLog(`[Server] HTTP server started on port ${server.address().port} `);
 });
+let portRetries = 0;
 server.on("error", (err) => {
-  if (err.code === "EADDRINUSE") {
-    const fallbackPort = PORT + 1;
-    addLog(`[Server] Port ${PORT} in use - trying port ${fallbackPort} `);
+  if (err.code === "EADDRINUSE" && portRetries < 10) {
+    portRetries++;
+    const fallbackPort = PORT + portRetries;
+    addLog(`[Server] Port in use - trying port ${fallbackPort} `);
     server.listen(fallbackPort, "0.0.0.0");
   } else {
     addLog(`[Server] HTTP server error: ${err.message} `);
@@ -1100,9 +1160,10 @@ function startSelfPing() {
   setInterval(() => {
     const protocol = renderUrl.startsWith("https") ? https : http;
     protocol
-      .get(`${renderUrl}/ping`, (res) => {
-        // Silent success
+      .get(`${renderUrl}/ping`, { timeout: 15000 }, (res) => {
+        res.resume(); // drain so the socket is released
       })
+      .on("timeout", function () { this.destroy(); })
       .on("error", (err) => {
         addLog(`[KeepAlive] Self-ping failed: ${err.message}`);
       });
@@ -1120,173 +1181,159 @@ setInterval(
     const mem = process.memoryUsage();
     const heapMB = (mem.heapUsed / 1024 / 1024).toFixed(2);
     addLog(`[Memory] Heap: ${heapMB} MB`);
+    // Years-long uptime guard: if memory keeps climbing, recycle the worker
+    // BEFORE it runs out of memory. Only when supervised (it will be restarted).
+    if (process.send && mem.heapUsed / 1024 / 1024 > 450) {
+      highMemChecks++;
+      if (highMemChecks >= 3) {
+        addLog("[Memory] Heap stayed above 450 MB - recycling worker", "error");
+        gracefulExit(0);
+      }
+    } else {
+      highMemChecks = 0;
+    }
   },
   5 * 60 * 1000,
 );
+let highMemChecks = 0;
 
-// ============================================================
-// BOT CREATION WITH RECONNECTION LOGIC
-// ============================================================
-// ============================================================
-// RECONNECTION & TIMEOUT MANAGEMENT
-// ============================================================
-let bot = null;
-let activeIntervals = [];
-let reconnectTimeoutId = null;
-let connectionTimeoutId = null;
-let isReconnecting = false;
-
-function clearBotTimeouts() {
-  if (reconnectTimeoutId) {
-    clearTimeout(reconnectTimeoutId);
-    reconnectTimeoutId = null;
-  }
-  if (connectionTimeoutId) {
-    clearTimeout(connectionTimeoutId);
-    connectionTimeoutId = null;
-  }
+// Heartbeat to the supervisor. It runs on this process's event loop, so if the
+// loop ever wedges the heartbeats stop and the supervisor kills + restarts us.
+if (process.send) {
+  setInterval(() => {
+    try { if (process.connected) process.send({ type: "heartbeat" }); } catch (_) {}
+  }, 10000);
+  process.on("disconnect", () => {
+    addLog("[System] Supervisor went away - shutting down");
+    gracefulExit(0);
+  });
 }
+
+// ============================================================
+// BOT CREATION VIA THE AUTHORITATIVE CONNECTION MANAGER
+// ============================================================
+// All connection lifecycle logic (create / retry / backoff / watchdogs /
+// stale-event protection) lives in connectionManager.js. index.js only:
+//   1. builds each fresh bot instance (buildBot), and
+//   2. wires manager events into the dashboard, modules and Discord alerts.
+// ============================================================
+let bot = null; // always === manager.bot for the CURRENT generation
+let activeIntervals = [];
 
 // FIX: Discord rate limiting - track last send time
 let lastDiscordSend = 0;
 const DISCORD_RATE_LIMIT_MS = 5000; // min 5s between webhook calls
 
 function clearAllIntervals() {
-  addLog(`[Cleanup] Clearing ${activeIntervals.length} intervals`);
+  if (activeIntervals.length) {
+    addLog(`[Cleanup] Clearing ${activeIntervals.length} intervals`);
+  }
   activeIntervals.forEach((id) => clearInterval(id));
   activeIntervals = [];
 }
 
 function addInterval(callback, delay) {
-  const id = setInterval(callback, delay);
+  const id = setInterval(() => {
+    // Guard: never run module callbacks against a stale/disconnected bot.
+    if (!bot || !botState.connected) return;
+    try {
+      callback();
+    } catch (e) {
+      addLog(`[Interval] Error: ${e.message}`);
+    }
+  }, delay);
   activeIntervals.push(id);
   return id;
 }
 
-function getReconnectDelay() {
-  if (botState.wasThrottled) {
-    botState.wasThrottled = false;
-    const throttleDelay = 60000 + Math.floor(Math.random() * 60000);
-    addLog(
-      `[Bot] Throttle detected - using extended delay: ${throttleDelay / 1000}s`,
-    );
-    return throttleDelay;
-  }
-
-  // FIX: read auto-reconnect-delay from settings as base delay
-  const baseDelay = config.utils["auto-reconnect-delay"] || 3000;
-  const maxDelay = config.utils["max-reconnect-delay"] || 30000;
-  const delay = Math.min(
-    baseDelay * Math.pow(2, botState.reconnectAttempts),
-    maxDelay,
-  );
-  const jitter = Math.floor(Math.random() * 2000);
-  return delay + jitter;
-}
-
-function createBot() {
-  if (isReconnecting) {
-    addLog("[Bot] Already reconnecting, skipping...");
-    return;
-  }
-
-  // Cleanup previous bot properly to avoid ghost bots
-  if (bot) {
-    clearAllIntervals();
-    try {
-      bot.removeAllListeners();
-      bot.end();
-    } catch (e) {
-      addLog("[Cleanup] Error ending previous bot:", e.message);
-    }
-    bot = null;
-  }
-
-  addLog(`[Bot] Creating bot instance...`);
+// ---- build ONE fresh bot instance per connection attempt (called by manager) ----
+function buildBot() {
   addLog(`[Bot] Connecting to ${config.server.ip}:${config.server.port}`);
 
-  try {
-    // FIX: use version:false to auto-detect server version so the bot can join any server.
-    // If the user explicitly sets a version in settings.json it is still respected.
-    const botVersion =
-      config.server.version && config.server.version.trim() !== ""
-        ? config.server.version
-        : false;
-    bot = mineflayer.createBot({
-      username: config["bot-account"].username,
-      password: config["bot-account"].password || undefined,
-      auth: config["bot-account"].type,
-      host: config.server.ip,
-      port: config.server.port,
-      version: botVersion,
-      hideErrors: false,
-      checkTimeoutInterval: 600000,
-    });
+  // Version: respect explicit user configuration; empty string => auto-detect.
+  const botVersion =
+    config.server.version && String(config.server.version).trim() !== ""
+      ? String(config.server.version).trim()
+      : false;
 
-    bot.loadPlugin(pathfinder);
+  const newBot = mineflayer.createBot({
+    username: config["bot-account"].username,
+    // Never log the password. It is only forwarded for 'microsoft'/'mojang' auth.
+    password: config["bot-account"].password || undefined,
+    auth: config["bot-account"].type || "offline",
+    host: config.server.ip,
+    port: Number(config.server.port) || 25565,
+    version: botVersion,
+    hideErrors: true, // we handle every error ourselves through the manager
+    checkTimeoutInterval: 60000, // keepalive watchdog (protocol level)
+    keepAlive: true,
+  });
 
-    // FIX: connection timeout - end the old bot before reconnecting to avoid ghost bots
-    clearBotTimeouts();
-    connectionTimeoutId = setTimeout(() => {
-      if (!botState.connected) {
-        addLog("[Bot] Connection timeout - no spawn received");
-        try {
-          bot.removeAllListeners();
-          bot.end();
-        } catch (e) {
-          /* ignore */
-        }
-        bot = null;
-        scheduleReconnect();
+  newBot.loadPlugin(pathfinder);
+  return newBot;
+}
+
+// ---- per-generation setup done when the manager confirms a stable session ----
+function onStableConnection(b) {
+  addLog(
+    `[Bot] [+] Connection stable! (Version: ${b.version}, gen ${manager.generation})`,
+  );
+}
+
+// ---- the single authoritative connection manager ----
+const { ConnectionManager, STATES } = require("./connectionManager");
+const manager = new ConnectionManager({
+  createFn: buildBot,
+  log: (level, msg) => addLog(msg, level === "error" ? "error" : undefined),
+  autoReconnect: config.utils["auto-reconnect"] !== false,
+  retry: {
+    idleTimeoutMs: config.utils["idle-timeout"] || 90000,
+    baseDelayMs: config.utils["auto-reconnect-delay"] || 3000,
+    maxDelayMs: config.utils["max-reconnect-delay"] || 60000,
+    minDelayMs: config.utils["min-reconnect-delay"] || 2000,
+    jitterRatio: config.utils["reconnect-jitter-ratio"],
+    throttlePenaltyMs: config.utils["throttle-penalty-delay"] || 60000,
+    connectTimeoutMs: config.utils["connection-timeout"] || 90000,
+    stableAfterMs: config.utils["stable-after"] || 30000,
+  },
+  hooks: {
+    onStateChange: (state) => {
+      botState.state = state;
+      botState.connected = state === STATES.ONLINE;
+      if (state === STATES.ONLINE) {
+        botState.lastActivity = Date.now();
       }
-    }, 150000); // 150s - Aternos servers can take 90-120s to finish spawning a player
-
-    // FIX: guard against spawn firing twice (can happen on some servers)
-    let spawnHandled = false;
-
-    bot.once("spawn", () => {
-      if (spawnHandled) return;
-      spawnHandled = true;
-
-      clearBotTimeouts();
-      botState.connected = true;
-      botState.lastActivity = Date.now();
-      botState.reconnectAttempts = 0;
-      isReconnecting = false;
-
+    },
+    onConnected: (b) => {
+      // Called on spawn of the CURRENT generation only. Safe place to init modules.
+      bot = b;
+      botState.startTime = Date.now(); // session uptime starts at spawn
       addLog(
-        `[Bot] [+] Successfully spawned on server! (Version: ${bot.version})`,
+        `[Bot] [+] Successfully spawned on server! (Version: ${b.version})`,
       );
-      if (
-        config.discord &&
-        config.discord.events &&
-        config.discord.events.connect
-      ) {
-        sendDiscordWebhook(
-          `[+] **Connected** to \`${config.server.ip}\``,
-          0x4ade80,
-        );
-      }
 
-      // FIX: use bot.version (auto-detected) instead of config value so minecraft-data always matches
-      const mcData = require("minecraft-data")(bot.version);
-      const defaultMove = new Movements(bot, mcData);
+      const mcData = require("minecraft-data")(b.version);
+      const defaultMove = new Movements(b, mcData);
       defaultMove.allowFreeMotion = false;
       defaultMove.canDig = false;
       defaultMove.liquidCost = 1000;
       defaultMove.fallDamageCost = 1000;
 
-      initializeModules(bot, mcData, defaultMove);
+      initializeModules(b, mcData, defaultMove);
 
       // Attempt creative mode (only works if bot has OP and enabled in settings)
       setTimeout(() => {
-        if (bot && botState.connected && config.server["try-creative"]) {
-          bot.chat("/gamemode creative");
-          addLog("[INFO] Attempted to set creative mode (requires OP)");
+        if (manager.bot === b && botState.connected && config.server["try-creative"]) {
+          try {
+            b.chat("/gamemode creative");
+            addLog("[INFO] Attempted to set creative mode (requires OP)");
+          } catch (e) {
+            addLog(`[INFO] Creative attempt failed: ${e.message}`);
+          }
         }
       }, 3000);
 
-      bot.on("messagestr", (message) => {
+      b.on("messagestr", (message) => {
         if (
           message.includes("commands.gamemode.success.self") ||
           message.includes("Set own game mode to Creative Mode")
@@ -1294,108 +1341,83 @@ function createBot() {
           addLog("[INFO] Bot is now in Creative Mode.");
         }
       });
-    });
-
-    // FIX: 'kicked' fires before 'end'. Remove the scheduleReconnect from 'kicked'
-    // so that 'end' is the single source of reconnect truth, preventing double-trigger.
-    bot.on("kicked", (reason) => {
-      // FIX: stringify reason if it's an object to make it readable in logs
-      const kickReason =
-        typeof reason === "object" ? JSON.stringify(reason) : reason;
-      addLog(`[Bot] Kicked: ${kickReason}`);
-      botState.connected = false;
-      botState.errors.push({
-        type: "kicked",
-        reason: kickReason,
-        time: Date.now(),
-      });
-      clearAllIntervals();
-
-      const reasonStr = String(kickReason).toLowerCase();
-      if (
-        reasonStr.includes("throttl") ||
-        reasonStr.includes("wait before reconnect") ||
-        reasonStr.includes("too fast")
-      ) {
-        addLog(
-          "[Bot] Throttle kick detected - will use extended reconnect delay",
-        );
-        botState.wasThrottled = true;
-      }
 
       if (
         config.discord &&
+        config.discord.enabled &&
         config.discord.events &&
-        config.discord.events.disconnect
+        config.discord.events.connect
       ) {
-        sendDiscordWebhook(`[!] **Kicked**: ${kickReason}`, 0xff0000);
+        sendDiscordWebhook(`[+] **Connected** to \`${config.server.ip}\``, 0x4ade80);
       }
-      // NOTE: do NOT call scheduleReconnect() here - 'end' will fire right after 'kicked' and handle it
-    });
-
-    // FIX: 'end' is the single reconnect trigger
-    bot.on("end", (reason) => {
-      addLog(`[Bot] Disconnected: ${reason || "Unknown reason"}`);
-      botState.connected = false;
+    },
+    onStable: (b) => onStableConnection(b),
+    onDisconnected: (info) => {
+      botState.lastDisconnectReason =
+        manager.lastDisconnectReason || info.message || "Unknown reason";
+      botState.reconnectAttempts = manager.attempt;
+      botState.lastDisconnectTime = manager.lastDisconnectTime;
+      botState.startTime = 0; // session uptime restarts on next connect
       clearAllIntervals();
-      spawnHandled = false; // reset for next connection
+      bot = null;
 
       if (
         config.discord &&
+        config.discord.enabled &&
         config.discord.events &&
         config.discord.events.disconnect
       ) {
-        sendDiscordWebhook(
-          `[-] **Disconnected**: ${reason || "Unknown"}`,
-          0xf87171,
-        );
+        const label =
+          info.type === "kicked"
+            ? `[!] **Kicked**: ${info.message}`
+            : `[-] **Disconnected**: ${info.message || "Unknown"} (${info.category || "unknown"})`;
+        sendDiscordWebhook(label, 0xf87171);
       }
+    },
+    onGiveUp: (info) => {
+      addLog(
+        `[Bot] Giving up fast retries after repeated "${info.category}" failures - check settings/server. Still retrying slowly.`,
+        "error",
+      );
+    },
+  },
+});
 
-      // ALWAYS reconnect — bot must never leave the server
-      scheduleReconnect();
-    });
+// ============================================================
+// ERROR HISTORY (bounded) + safe async helper
+// ============================================================
+const MAX_ERRORS = 100;
+botState.errors = []; // bounded: trimmed on push below
 
-    bot.on("error", (err) => {
-      const msg = err.message || "";
-      addLog(`[Bot] Error: ${msg}`);
-      botState.errors.push({ type: "error", message: msg, time: Date.now() });
-      // Don't reconnect on error - let 'end' event handle it
-    });
-  } catch (err) {
-    addLog(`[Bot] Failed to create bot: ${err.message}`);
-    scheduleReconnect();
+function recordError(entry) {
+  botState.errors.push({ ...entry, time: entry.time || Date.now() });
+  if (botState.errors.length > MAX_ERRORS) {
+    botState.errors = botState.errors.slice(-50);
   }
 }
 
-function scheduleReconnect() {
-  clearBotTimeouts();
-
-  // FIX: don't stack reconnect if already waiting
-  if (isReconnecting) {
-    addLog("[Bot] Reconnect already scheduled, skipping duplicate.");
-    return;
-  }
-
-  isReconnecting = true;
-  botState.reconnectAttempts++;
-
-  const delay = getReconnectDelay();
-  addLog(
-    `[Bot] Reconnecting in ${delay / 1000}s (attempt #${botState.reconnectAttempts})`,
-  );
-
-  reconnectTimeoutId = setTimeout(() => {
-    reconnectTimeoutId = null;
-    isReconnecting = false;
-    createBot();
-  }, delay);
+// Run an async operation without ever producing an unhandled rejection.
+function safeAsync(label, fn) {
+  return Promise.resolve()
+    .then(fn)
+    .catch((e) => {
+      const msg = (e && e.message) || String(e);
+      addLog(`[${label}] Async error: ${msg}`, "error");
+      recordError({ type: label, message: msg });
+    });
 }
 
 // ============================================================
 // MODULE INITIALIZATION
 // ============================================================
-function initializeModules(bot, mcData, defaultMove) {
+// FIX: the auto-auth failsafe timer and the one-shot chat-message timers are
+// now registered through addInterval() so they are cleaned up automatically on
+// disconnect/stop (previously they could fire against a stale bot or leak).
+function initializeModules(currentBot, mcData, defaultMove) {
   addLog("[Modules] Initializing all modules...");
+  const gen = manager.generation;
+  const isCurrent = () =>
+    gen === manager.generation && manager.bot === currentBot && botState.connected;
 
   // ---------- AUTO AUTH (REACTIVE) ----------
   if (config.utils["auto-auth"] && config.utils["auto-auth"].enabled) {
@@ -1403,19 +1425,21 @@ function initializeModules(bot, mcData, defaultMove) {
     let authHandled = false;
 
     const tryAuth = (type) => {
-      if (authHandled || !bot || !botState.connected) return;
+      if (authHandled || !isCurrent()) return;
       authHandled = true;
-      if (type === "register") {
-        bot.chat(`/register ${password} ${password}`);
-        addLog("[Auth] Detected register prompt - sent /register");
-      } else {
-        bot.chat(`/login ${password}`);
-        addLog("[Auth] Detected login prompt - sent /login");
-      }
+      safeAsync("Auth", () => {
+        if (type === "register") {
+          currentBot.chat(`/register ${password} ${password}`);
+          addLog("[Auth] Detected register prompt - sent /register");
+        } else {
+          currentBot.chat(`/login ${password}`);
+          addLog("[Auth] Detected login prompt - sent /login");
+        }
+      });
     };
 
-    bot.on("messagestr", (message) => {
-      if (authHandled) return;
+    currentBot.on("messagestr", (message) => {
+      if (authHandled || !isCurrent()) return;
       const msg = message.toLowerCase();
       if (
         msg.includes("/register") ||
@@ -1432,41 +1456,49 @@ function initializeModules(bot, mcData, defaultMove) {
       }
     });
 
-    // Failsafe: if no prompt after 10s, try login anyway
-    setTimeout(() => {
-      if (!authHandled && bot && botState.connected) {
-        addLog(
-          "[Auth] No prompt detected after 10s, sending /login as failsafe",
-        );
-        bot.chat(`/login ${password}`);
-        authHandled = true;
-      }
-    }, 10000);
+    // Failsafe: if no prompt after 10s, try login anyway.
+    // Registered via addInterval so it is cancelled on disconnect/stop.
+    const authFailsafe = addInterval(
+      () => {
+        clearInterval(authFailsafe); // one-shot
+        if (!authHandled && isCurrent()) {
+          addLog("[Auth] No prompt detected after 10s, sending /login as failsafe");
+          tryAuth("login");
+        }
+      },
+      10000,
+    );
   }
 
   // ---------- CHAT MESSAGES ----------
   if (config.utils["chat-messages"] && config.utils["chat-messages"].enabled) {
-    const messages = config.utils["chat-messages"].messages;
-    if (config.utils["chat-messages"].repeat) {
+    const messages = config.utils["chat-messages"].messages || [];
+    if (messages.length === 0) {
+      addLog("[ChatMessages] Enabled but no messages configured - skipping", "warn");
+    } else if (config.utils["chat-messages"].repeat) {
       let i = 0;
       addInterval(() => {
-        if (bot && botState.connected) {
-          bot.chat(messages[i]);
+        safeAsync("ChatMessages", () => {
+          currentBot.chat(messages[i]);
           botState.lastActivity = Date.now();
           i = (i + 1) % messages.length;
-        }
-      }, config.utils["chat-messages"]["repeat-delay"] * 1000);
+        });
+      }, (config.utils["chat-messages"]["repeat-delay"] || 60) * 1000);
     } else {
       messages.forEach((msg, idx) => {
-        setTimeout(() => {
-          if (bot && botState.connected) bot.chat(msg);
-        }, idx * 1000);
+        const t = addInterval(
+          () => {
+            clearInterval(t); // one-shot, but tracked for cleanup on disconnect
+            safeAsync("ChatMessages", () => currentBot.chat(msg));
+          },
+          Math.max(idx * 1000, 500),
+        );
       });
     }
   }
 
   // ---------- MOVE TO POSITION ----------
-  // FIX: only use position goal if circle-walk is NOT enabled (they fight over pathfinder)
+  // Only use position goal if circle-walk is NOT enabled (they fight over pathfinder)
   if (
     config.position &&
     config.position.enabled &&
@@ -1476,21 +1508,25 @@ function initializeModules(bot, mcData, defaultMove) {
       config.movement["circle-walk"].enabled
     )
   ) {
-    bot.pathfinder.setMovements(defaultMove);
-    bot.pathfinder.setGoal(
-      new GoalBlock(config.position.x, config.position.y, config.position.z),
-    );
-    addLog("[Position] Navigating to configured position...");
+    safeAsync("Position", () => {
+      currentBot.pathfinder.setMovements(defaultMove);
+      currentBot.pathfinder.setGoal(
+        new GoalBlock(config.position.x, config.position.y, config.position.z),
+      );
+      addLog("[Position] Navigating to configured position...");
+    });
   }
 
   // ---------- ANTI-AFK ----------
+  // NOTE: these are client-side activity pings only. They cannot bypass a
+  // server-side AFK kick policy that ignores such input; if the server still
+  // kicks for AFK, that must be fixed server-side (or with real play).
   if (config.utils["anti-afk"] && config.utils["anti-afk"].enabled) {
     // Arm swinging
     addInterval(
       () => {
-        if (!bot || !botState.connected) return;
         try {
-          bot.swingArm();
+          currentBot.swingArm();
         } catch (e) {}
       },
       10000 + Math.floor(Math.random() * 50000),
@@ -1499,34 +1535,26 @@ function initializeModules(bot, mcData, defaultMove) {
     // Hotbar cycling
     addInterval(
       () => {
-        if (!bot || !botState.connected) return;
         try {
           const slot = Math.floor(Math.random() * 9);
-          bot.setQuickBarSlot(slot);
+          currentBot.setQuickBarSlot(slot);
         } catch (e) {}
       },
       30000 + Math.floor(Math.random() * 90000),
     );
 
-    // Teabagging
+    // Teabagging (occasional sneak pulses)
     addInterval(
       () => {
-        if (
-          !bot ||
-          !botState.connected ||
-          typeof bot.setControlState !== "function"
-        )
-          return;
+        if (typeof currentBot.setControlState !== "function") return;
         if (Math.random() > 0.9) {
           let count = 2 + Math.floor(Math.random() * 4);
           const doTeabag = () => {
-            if (count <= 0 || !bot || typeof bot.setControlState !== "function")
-              return;
+            if (!isCurrent() || count <= 0) return;
             try {
-              bot.setControlState("sneak", true);
+              currentBot.setControlState("sneak", true);
               setTimeout(() => {
-                if (bot && typeof bot.setControlState === "function")
-                  bot.setControlState("sneak", false);
+                if (isCurrent()) currentBot.setControlState("sneak", false);
                 count--;
                 setTimeout(doTeabag, 150);
               }, 150);
@@ -1538,7 +1566,7 @@ function initializeModules(bot, mcData, defaultMove) {
       120000 + Math.floor(Math.random() * 180000),
     );
 
-    // FIX: micro-walk only when circle-walk is NOT running, to avoid interrupting pathfinder
+    // Micro-walk only when circle-walk is NOT running, to avoid interrupting pathfinder
     if (
       !(
         config.movement &&
@@ -1548,26 +1576,21 @@ function initializeModules(bot, mcData, defaultMove) {
     ) {
       addInterval(
         () => {
-          if (
-            !bot ||
-            !botState.connected ||
-            typeof bot.setControlState !== "function"
-          )
-            return;
+          if (typeof currentBot.setControlState !== "function") return;
           try {
             const yaw = Math.random() * Math.PI * 2;
-            bot.look(yaw, 0, true);
-            bot.setControlState("forward", true);
+            currentBot.look(yaw, 0, true);
+            currentBot.setControlState("forward", true);
             setTimeout(
               () => {
-                if (bot && typeof bot.setControlState === "function")
-                  bot.setControlState("forward", false);
+                if (isCurrent())
+                  currentBot.setControlState("forward", false);
               },
               500 + Math.floor(Math.random() * 1500),
             );
             botState.lastActivity = Date.now();
           } catch (e) {
-            addLog("[AntiAFK] Walk error:", e.message);
+            addLog(`[AntiAFK] Walk error: ${e.message}`, "warn");
           }
         },
         120000 + Math.floor(Math.random() * 360000),
@@ -1576,24 +1599,22 @@ function initializeModules(bot, mcData, defaultMove) {
 
     if (config.utils["anti-afk"].sneak) {
       try {
-        if (typeof bot.setControlState === "function")
-          bot.setControlState("sneak", true);
+        if (typeof currentBot.setControlState === "function")
+          currentBot.setControlState("sneak", true);
       } catch (e) {}
     }
   }
 
   // ---------- MOVEMENT MODULES ----------
-  // FIX: check top-level movement.enabled flag
+  // Top-level movement.enabled flag respected; sub-modules independent.
   if (config.movement && config.movement.enabled !== false) {
-    // FIX: circle-walk and random-jump both jump - only run one jumping mechanism
-    // random-jump is skipped if anti-afk jump is handled elsewhere; we only use random-jump here
     if (
       config.movement["circle-walk"] &&
       config.movement["circle-walk"].enabled
     ) {
-      startCircleWalk(bot, defaultMove);
+      startCircleWalk(currentBot, defaultMove);
     }
-    // FIX: only run random-jump if circle-walk is NOT running (circle-walk also keeps bot moving)
+    // random-jump skipped while circle-walk runs (both move the bot; avoid fighting)
     if (
       config.movement["random-jump"] &&
       config.movement["random-jump"].enabled &&
@@ -1601,29 +1622,29 @@ function initializeModules(bot, mcData, defaultMove) {
         config.movement["circle-walk"] && config.movement["circle-walk"].enabled
       )
     ) {
-      startRandomJump(bot);
+      startRandomJump(currentBot);
     }
     if (
       config.movement["look-around"] &&
       config.movement["look-around"].enabled
     ) {
-      startLookAround(bot);
+      startLookAround(currentBot);
     }
   }
 
   // ---------- CUSTOM MODULES ----------
-  // FIX: avoidMobs AND combatModule conflict - if combat is enabled, don't run avoidMobs at the same time
+  // avoidMobs and combat both steer/attack - never run them simultaneously
   if (config.modules.avoidMobs && !config.modules.combat) {
-    avoidMobs(bot);
+    avoidMobs(currentBot);
   }
   if (config.modules.combat) {
-    combatModule(bot, mcData);
+    combatModule(currentBot, mcData);
   }
   if (config.modules.beds) {
-    bedModule(bot, mcData);
+    bedModule(currentBot, mcData);
   }
   if (config.modules.chat) {
-    chatModule(bot);
+    chatModule(currentBot);
   }
 
   addLog("[Modules] All modules initialized!");
@@ -1632,66 +1653,70 @@ function initializeModules(bot, mcData, defaultMove) {
 // ============================================================
 // MOVEMENT HELPERS
 // ============================================================
-function startCircleWalk(bot, defaultMove) {
+// All helpers receive the bot instance they belong to and verify it is still
+// the CURRENT generation before touching it (stale-callback protection).
+// Their intervals are registered through addInterval() so they are cleaned up
+// automatically on every disconnect.
+function isBotCurrent(b) {
+  return b && manager.bot === b && botState.connected;
+}
+
+function startCircleWalk(currentBot, defaultMove) {
   const radius = config.movement["circle-walk"].radius;
   let angle = 0;
   let lastPathTime = 0;
 
   addInterval(() => {
-    if (!bot || !botState.connected) return;
+    if (!isBotCurrent(currentBot)) return;
     const now = Date.now();
     if (now - lastPathTime < 2000) return;
     lastPathTime = now;
     try {
-      const x = bot.entity.position.x + Math.cos(angle) * radius;
-      const z = bot.entity.position.z + Math.sin(angle) * radius;
-      bot.pathfinder.setMovements(defaultMove);
-      bot.pathfinder.setGoal(
+      const x = currentBot.entity.position.x + Math.cos(angle) * radius;
+      const z = currentBot.entity.position.z + Math.sin(angle) * radius;
+      currentBot.pathfinder.setMovements(defaultMove);
+      currentBot.pathfinder.setGoal(
         new GoalBlock(
           Math.floor(x),
-          Math.floor(bot.entity.position.y),
+          Math.floor(currentBot.entity.position.y),
           Math.floor(z),
         ),
       );
       angle += Math.PI / 4;
       botState.lastActivity = Date.now();
     } catch (e) {
-      addLog("[CircleWalk] Error:", e.message);
+      addLog(`[CircleWalk] Error: ${e.message}`, "warn");
     }
   }, config.movement["circle-walk"].speed);
 }
 
-function startRandomJump(bot) {
+function startRandomJump(currentBot) {
   addInterval(() => {
-    if (
-      !bot ||
-      !botState.connected ||
-      typeof bot.setControlState !== "function"
-    )
-      return;
+    if (!isBotCurrent(currentBot)) return;
+    if (typeof currentBot.setControlState !== "function") return;
     try {
-      bot.setControlState("jump", true);
+      currentBot.setControlState("jump", true);
       setTimeout(() => {
-        if (bot && typeof bot.setControlState === "function")
-          bot.setControlState("jump", false);
+        if (isBotCurrent(currentBot))
+          currentBot.setControlState("jump", false);
       }, 300);
       botState.lastActivity = Date.now();
     } catch (e) {
-      addLog("[RandomJump] Error:", e.message);
+      addLog(`[RandomJump] Error: ${e.message}`, "warn");
     }
   }, config.movement["random-jump"].interval);
 }
 
-function startLookAround(bot) {
+function startLookAround(currentBot) {
   addInterval(() => {
-    if (!bot || !botState.connected) return;
+    if (!isBotCurrent(currentBot)) return;
     try {
       const yaw = Math.random() * Math.PI * 2 - Math.PI;
       const pitch = (Math.random() * Math.PI) / 2 - Math.PI / 4;
-      bot.look(yaw, pitch, false);
+      currentBot.look(yaw, pitch, false);
       botState.lastActivity = Date.now();
     } catch (e) {
-      addLog("[LookAround] Error:", e.message);
+      addLog(`[LookAround] Error: ${e.message}`, "warn");
     }
   }, config.movement["look-around"].interval);
 }
@@ -1701,69 +1726,63 @@ function startLookAround(bot) {
 // ============================================================
 
 // Avoid mobs/players
-// FIX: e.username only exists on players; use e.name for mobs - now handled properly
-function avoidMobs(bot) {
+// e.username only exists on players; e.name is used for mobs.
+function avoidMobs(currentBot) {
   const safeDistance = 5;
   addInterval(() => {
-    if (
-      !bot ||
-      !botState.connected ||
-      typeof bot.setControlState !== "function"
-    )
-      return;
+    if (!isBotCurrent(currentBot)) return;
+    if (typeof currentBot.setControlState !== "function") return;
     try {
-      const entities = Object.values(bot.entities).filter(
+      const entities = Object.values(currentBot.entities).filter(
         (e) =>
           e.type === "mob" ||
-          (e.type === "player" && e.username !== bot.username),
+          (e.type === "player" && e.username !== currentBot.username),
       );
       for (const e of entities) {
         if (!e.position) continue;
-        const distance = bot.entity.position.distanceTo(e.position);
+        const distance = currentBot.entity.position.distanceTo(e.position);
         if (distance < safeDistance) {
-          bot.setControlState("back", true);
+          currentBot.setControlState("back", true);
           setTimeout(() => {
-            if (bot && typeof bot.setControlState === "function")
-              bot.setControlState("back", false);
+            if (isBotCurrent(currentBot))
+              currentBot.setControlState("back", false);
           }, 500);
           break;
         }
       }
     } catch (e) {
-      addLog("[AvoidMobs] Error:", e.message);
+      addLog(`[AvoidMobs] Error: ${e.message}`, "warn");
     }
   }, 2000);
 }
 
 // Combat module
-// FIX: attack cooldown for 1.9+ (600ms minimum between attacks)
-// FIX: lock onto a target for multiple ticks instead of randomly switching every tick
-// FIX: autoEat - use i.foodPoints directly (mineflayer item property) instead of broken mcData lookup
-function combatModule(bot, mcData) {
+// Attack cooldown for 1.9+ (600ms minimum between attacks); target locking;
+// autoEat uses item.foodPoints directly.
+function combatModule(currentBot, mcData) {
   let lastAttackTime = 0;
   let lockedTarget = null;
   let lockedTargetExpiry = 0;
 
-  // FIX: use physicsTick (not the deprecated physicTick)
-  bot.on("physicsTick", () => {
-    if (!bot || !botState.connected) return;
+  currentBot.on("physicsTick", () => {
+    if (!isBotCurrent(currentBot)) return;
     if (!config.combat["attack-mobs"]) return;
 
     const now = Date.now();
-    // FIX: 1.9+ attack cooldown - respect at least 600ms between swings
+    // 1.9+ attack cooldown - respect at least 600ms between swings
     if (now - lastAttackTime < 620) return;
 
     try {
-      // FIX: only pick a new target if current one is gone or lock expired
+      // Only pick a new target if current one is gone or lock expired
       if (
         lockedTarget &&
         now < lockedTargetExpiry &&
-        bot.entities[lockedTarget.id] &&
+        currentBot.entities[lockedTarget.id] &&
         lockedTarget.position
       ) {
-        const dist = bot.entity.position.distanceTo(lockedTarget.position);
+        const dist = currentBot.entity.position.distanceTo(lockedTarget.position);
         if (dist < 4) {
-          bot.attack(lockedTarget);
+          currentBot.attack(lockedTarget);
           lastAttackTime = now;
           return;
         } else {
@@ -1772,61 +1791,61 @@ function combatModule(bot, mcData) {
       }
 
       // Pick a new target
-      const mobs = Object.values(bot.entities).filter(
+      const mobs = Object.values(currentBot.entities).filter(
         (e) =>
           e.type === "mob" &&
           e.position &&
-          bot.entity.position.distanceTo(e.position) < 4,
+          currentBot.entity.position.distanceTo(e.position) < 4,
       );
       if (mobs.length > 0) {
         lockedTarget = mobs[0];
         lockedTargetExpiry = now + 3000; // stick to same mob for 3 seconds
-        bot.attack(lockedTarget);
+        currentBot.attack(lockedTarget);
         lastAttackTime = now;
       }
     } catch (e) {
-      addLog("[Combat] Error:", e.message);
+      addLog(`[Combat] Error: ${e.message}`, "warn");
     }
   });
 
-  // FIX: autoEat - check foodPoints property on the item directly (works reliably)
-  bot.on("health", () => {
+  // autoEat - check foodPoints property on the item directly (works reliably)
+  currentBot.on("health", () => {
+    if (!isBotCurrent(currentBot)) return;
     if (!config.combat["auto-eat"]) return;
-    try {
-      if (bot.food < 14) {
-        const food = bot.inventory
+    safeAsync("AutoEat", () => {
+      if (currentBot.food < 14) {
+        const food = currentBot.inventory
           .items()
           .find((i) => i.foodPoints && i.foodPoints > 0);
         if (food) {
-          bot
+          return currentBot
             .equip(food, "hand")
-            .then(() => bot.consume())
-            .catch((e) => addLog("[AutoEat] Error:", e.message));
+            .then(() => currentBot.consume());
         }
       }
-    } catch (e) {
-      addLog("[AutoEat] Error:", e.message);
-    }
+      return undefined;
+    });
   });
 }
 
 // Bed module
-// FIX: bot.isSleeping can be stale; use a local isTryingToSleep guard to prevent double-sleep errors
-// FIX: place-night was false in default settings - documentation note added
-function bedModule(bot, mcData) {
+// bot.isSleeping can be stale; use a local isTryingToSleep guard to prevent double-sleep errors.
+// place-night must be enabled in settings for this to do anything.
+function bedModule(currentBot, mcData) {
   let isTryingToSleep = false;
 
   addInterval(async () => {
-    if (!bot || !botState.connected) return;
-    if (!config.beds["place-night"]) return; // FIX: check flag (was always skipping before)
+    if (!isBotCurrent(currentBot)) return;
+    if (!config.beds["place-night"]) return;
 
     try {
       const isNight =
-        bot.time.timeOfDay >= 12500 && bot.time.timeOfDay <= 23500;
+        currentBot.time.timeOfDay >= 12500 &&
+        currentBot.time.timeOfDay <= 23500;
 
-      // FIX: use local guard instead of stale bot.isSleeping
+      // Use local guard instead of stale bot.isSleeping
       if (isNight && !isTryingToSleep) {
-        const bedBlock = bot.findBlock({
+        const bedBlock = currentBot.findBlock({
           matching: (block) => block.name.includes("bed"),
           maxDistance: 8,
         });
@@ -1834,7 +1853,7 @@ function bedModule(bot, mcData) {
         if (bedBlock) {
           isTryingToSleep = true;
           try {
-            await bot.sleep(bedBlock);
+            await currentBot.sleep(bedBlock);
             addLog("[Bed] Sleeping...");
           } catch (e) {
             // Can't sleep - maybe not night enough or monsters nearby
@@ -1845,19 +1864,21 @@ function bedModule(bot, mcData) {
       }
     } catch (e) {
       isTryingToSleep = false;
-      addLog("[Bed] Error:", e.message);
+      addLog(`[Bed] Error: ${e.message}`, "warn");
     }
   }, 10000);
 }
 
 // Chat module
-// FIX: wire up discord.events.chat flag
-function chatModule(bot) {
-  bot.on("chat", (username, message) => {
-    if (!bot || username === bot.username) return;
+// Forwards chat to Discord when discord.events.chat is enabled.
+function chatModule(currentBot) {
+  let lastGreetAt = 0;
+  const greetedAt = new Map();
+  currentBot.on("chat", (username, message) => {
+    if (!isBotCurrent(currentBot) || username === currentBot.username) return;
 
     try {
-      // FIX: send chat events to Discord if enabled
+      // Send chat events to Discord if enabled
       if (
         config.discord &&
         config.discord.enabled &&
@@ -1868,17 +1889,27 @@ function chatModule(bot) {
       }
 
       if (config.chat && config.chat.respond) {
-        const lowerMsg = message.toLowerCase();
-        if (lowerMsg.includes("hello") || lowerMsg.includes("hi")) {
-          bot.chat(`Hello, ${username}!`);
+        // Whole-word match + cooldowns: the old substring match ("hi" in "this")
+        // made the bot answer almost every message, which triggers server
+        // anti-spam kicks - a classic cause of "keeps disconnecting".
+        const nowT = Date.now();
+        if (
+          /\b(hello|hi|hey)\b/i.test(message) &&
+          nowT - lastGreetAt > 15000 &&
+          nowT - (greetedAt.get(username) || 0) > 60000
+        ) {
+          lastGreetAt = nowT;
+          greetedAt.set(username, nowT);
+          if (greetedAt.size > 200) greetedAt.clear();
+          currentBot.chat(`Hello, ${username}!`);
         }
         if (message.startsWith("!tp ")) {
           const target = message.split(" ")[1];
-          if (target) bot.chat(`/tp ${target}`);
+          if (target) currentBot.chat(`/tp ${target}`);
         }
       }
     } catch (e) {
-      addLog("[Chat] Error:", e.message);
+      addLog(`[Chat] Error: ${e.message}`, "warn");
     }
   });
 }
@@ -1893,12 +1924,14 @@ const rl = readline.createInterface({
   terminal: false,
 });
 
+rl.on("error", () => {});
+process.stdin.on("error", () => {});
 rl.on("line", (line) => {
   if (!bot || !botState.connected) {
     addLog("[Console] Bot not connected");
     return;
   }
-
+  try {
   const trimmed = line.trim();
   if (trimmed.startsWith("say ")) {
     bot.chat(trimmed.slice(4));
@@ -1911,12 +1944,15 @@ rl.on("line", (line) => {
   } else {
     bot.chat(trimmed);
   }
+  } catch (e) {
+    addLog(`[Console] Error: ${e.message}`, "warn");
+  }
 });
 
 // ============================================================
 // DISCORD WEBHOOK INTEGRATION
-// FIX: use Buffer.byteLength for Content-Length (handles non-ASCII usernames correctly)
-// FIX: rate limiting to avoid spam when bot is flapping
+// Uses Buffer.byteLength for Content-Length (handles non-ASCII correctly)
+// and rate limiting to avoid spam when the bot is flapping.
 // ============================================================
 function sendDiscordWebhook(content, color = 0x0099ff) {
   if (
@@ -1927,7 +1963,7 @@ function sendDiscordWebhook(content, color = 0x0099ff) {
   )
     return;
 
-  // FIX: Discord rate limiting - skip if sent too recently
+  // Discord rate limiting - skip if sent too recently
   const now = Date.now();
   if (now - lastDiscordSend < DISCORD_RATE_LIMIT_MS) {
     addLog("[Discord] Rate limited - skipping webhook");
@@ -1935,145 +1971,161 @@ function sendDiscordWebhook(content, color = 0x0099ff) {
   }
   lastDiscordSend = now;
 
-  const protocol = config.discord.webhookUrl.startsWith("https") ? https : http;
-  const urlParts = new URL(config.discord.webhookUrl);
+  safeAsync("Discord", () => {
+    const protocol = config.discord.webhookUrl.startsWith("https") ? https : http;
+    const urlParts = new URL(config.discord.webhookUrl);
 
-  const payload = JSON.stringify({
-    username: config.name,
-    embeds: [
-      {
-        description: content,
-        color: color,
-        timestamp: new Date().toISOString(),
-        footer: { text: "Slobos AFK Bot" },
+    const payload = JSON.stringify({
+      username: config.name,
+      embeds: [
+        {
+          description: content,
+          color: color,
+          timestamp: new Date().toISOString(),
+          footer: { text: "Slobos AFK Bot" },
+        },
+      ],
+    });
+
+    const options = {
+      hostname: urlParts.hostname,
+      port: urlParts.protocol === "https:" ? 443 : 80,
+      path: urlParts.pathname + urlParts.search,
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        // Buffer.byteLength instead of payload.length - handles non-ASCII
+        "Content-Length": Buffer.byteLength(payload, "utf8"),
       },
-    ],
+    };
+
+    return new Promise((resolve) => {
+      const req = protocol.request(options, (res) => {
+        res.resume(); // drain response so the socket closes cleanly
+        resolve();
+      });
+      req.on("error", (e) => {
+        addLog(`[Discord] Error sending webhook: ${e.message}`, "warn");
+        resolve();
+      });
+      req.setTimeout(10000, () => {
+        req.destroy(new Error("webhook timeout"));
+      });
+      req.write(payload);
+      req.end();
+    });
   });
-
-  const options = {
-    hostname: urlParts.hostname,
-    port: 443,
-    path: urlParts.pathname + urlParts.search,
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      // FIX: use Buffer.byteLength instead of payload.length - handles non-ASCII (e.g. usernames with accents/emoji)
-      "Content-Length": Buffer.byteLength(payload, "utf8"),
-    },
-  };
-
-  const req = protocol.request(options, (res) => {
-    // Silent success
-  });
-
-  req.on("error", (e) => {
-    addLog(`[Discord] Error sending webhook: ${e.message}`);
-  });
-
-  req.write(payload);
-  req.end();
 }
 
 // ============================================================
-// CRASH RECOVERY - IMMORTAL MODE
-// FIX: guard against uncaughtException stacking reconnects when isReconnecting is already true
+// PROCESS STABILITY
 // ============================================================
-process.on("uncaughtException", (err) => {
-  const msg = err.message || "Unknown";
-  addLog(`[FATAL] Uncaught Exception: ${msg}`);
-  botState.errors.push({ type: "uncaught", message: msg, time: Date.now() });
+// uncaughtException / unhandledRejection: log, record (bounded), recover only
+// from KNOWN transient network errors by nudging the connection manager. The
+// manager itself guarantees exactly one retry, so an error storm can never
+// create multiple reconnect loops. Unknown/fatal errors are logged loudly;
+// repeated fatal errors trigger a clean supervised restart (the hosting
+// platform's process restarter relaunches us).
+let recentFatalCount = 0;
+let recentFatalWindow = Date.now();
 
-  // Cap errors array to prevent memory leak over long uptimes
-  if (botState.errors.length > 100) {
-    botState.errors = botState.errors.slice(-50);
-  }
-
-  const isNetworkError =
+function isTransientNetworkError(msg) {
+  return (
     msg.includes("PartialReadError") ||
     msg.includes("ECONNRESET") ||
     msg.includes("EPIPE") ||
     msg.includes("ETIMEDOUT") ||
+    msg.includes("ENOTFOUND") ||
+    msg.includes("EAI_AGAIN") ||
+    msg.includes("ECONNREFUSED") ||
     msg.includes("timed out") ||
     msg.includes("write after end") ||
-    msg.includes("This socket has been ended");
-
-  if (isNetworkError) {
-    addLog("[FATAL] Known network/protocol error - recovering gracefully...");
-  }
-
-  // ALWAYS recover — bot must never stay disconnected
-  clearAllIntervals();
-  botState.connected = false;
-
-  // FIX: reset isReconnecting if it was stuck, then schedule reconnect
-  if (isReconnecting) {
-    addLog(
-      "[FATAL] isReconnecting was stuck - resetting before crash recovery",
-    );
-    isReconnecting = false;
-    // BUG FIX: was referencing non-existent 'reconnectTimeout' — correct name is 'reconnectTimeoutId'
-    if (reconnectTimeoutId) {
-      clearTimeout(reconnectTimeoutId);
-      reconnectTimeoutId = null;
-    }
-  }
-
-  setTimeout(
-    () => {
-      scheduleReconnect();
-    },
-    isNetworkError ? 5000 : 10000,
+    msg.includes("This socket has been ended")
   );
+}
+
+process.on("uncaughtException", (err) => {
+  const msg = (err && err.message) || "Unknown";
+  addLog(`[FATAL] Uncaught Exception: ${msg}`, "error");
+  recordError({ type: "uncaught", message: msg });
+
+  if (isTransientNetworkError(msg)) {
+    addLog("[FATAL] Known network/protocol error - recovering via manager...");
+    // If the current generation is wedged, end it; its 'end' event flows through
+    // the manager which schedules exactly ONE retry. Safe no-op otherwise.
+    try { manager.recover(`network exception: ${msg}`); } catch (_) {}
+    return;
+  }
+
+  // Unknown exception: the current connection may be in a corrupted state, so
+  // cycle it through the manager (backoff-protected) instead of limping on.
+  try { manager.recover(`uncaught exception: ${msg}`); } catch (_) {}
+
+  // Non-network exceptions may mean corrupted state. One occurrence: keep going.
+  // Repeated occurrences within 60s: exit cleanly so the supervisor restarts us.
+  const nowT = Date.now();
+  if (nowT - recentFatalWindow > 60000) {
+    recentFatalWindow = nowT;
+    recentFatalCount = 0;
+  }
+  recentFatalCount++;
+  if (recentFatalCount >= 5) {
+    addLog("[FATAL] Repeated uncaught exceptions - exiting for supervised restart", "error");
+    gracefulExit(1);
+  }
 });
 
 process.on("unhandledRejection", (reason) => {
-  const msg = String(reason);
-  addLog(`[FATAL] Unhandled Rejection: ${reason}`);
-  botState.errors.push({ type: "rejection", message: msg, time: Date.now() });
-  if (botState.errors.length > 100) {
-    botState.errors = botState.errors.slice(-50);
-  }
-
-  const isNetworkError =
-    msg.includes("ETIMEDOUT") ||
-    msg.includes("ECONNRESET") ||
-    msg.includes("EPIPE") ||
-    msg.includes("ENOTFOUND") ||
-    msg.includes("timed out") ||
-    msg.includes("PartialReadError");
-
-  if (isNetworkError && !isReconnecting) {
-    addLog("[FATAL] Network rejection — triggering reconnect...");
-    clearAllIntervals();
-    botState.connected = false;
-    if (bot) {
-      try { bot.end(); } catch (_) {}
-      bot = null;
-    }
-    scheduleReconnect();
+  const msg = String((reason && reason.message) || reason);
+  addLog(`[FATAL] Unhandled Rejection: ${msg}`, "error");
+  recordError({ type: "rejection", message: msg });
+  if (isTransientNetworkError(msg)) {
+    addLog("[FATAL] Network rejection - verifying connection via manager...");
+    try { manager.recover(`network rejection: ${msg}`); } catch (_) {}
   }
 });
 
+let shuttingDown = false;
+function gracefulExit(code = 0) {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  addLog("[System] Graceful shutdown starting...");
+  manager.shutdown(); // stops timers, cancels retries, disconnects current bot
+  clearAllIntervals();
+  try { rl.close(); } catch (_) {}
+  try { server.close(() => process.exit(code)); } catch (_) { process.exit(code); }
+  // Hard deadline in case the HTTP server refuses to close
+  setTimeout(() => process.exit(code), 5000).unref();
+}
+
+// Hosting platforms send SIGTERM/SIGINT to stop or restart the process.
+// Ignoring them prevents clean restarts, so we shut down properly.
 process.on("SIGTERM", () => {
-  addLog("[System] SIGTERM received — ignoring, bot will stay alive.");
+  addLog("[System] SIGTERM received - shutting down gracefully");
+  gracefulExit(0);
 });
-
 process.on("SIGINT", () => {
-  addLog("[System] SIGINT received — ignoring, bot will stay alive.");
+  addLog("[System] SIGINT received - shutting down gracefully");
+  gracefulExit(0);
 });
 
 // =============================
 //===============================
 // START THE BOT
 // ============================================================
-addLog("=".repeat(50));
-addLog("  Minecraft AFK Bot v2.5 - Bug-Fixed Edition");
-addLog("=".repeat(50));
+addLog("=" .repeat(50));
+addLog("  Minecraft AFK Bot v2.6 - Reliable Connection Manager Edition");
+addLog("=" .repeat(50));
 addLog(`Server: ${config.server.ip}:${config.server.port}`);
-addLog(`Version: ${config.server.version}`);
+addLog(`Version: ${config.server.version || "(auto-detect)"}`);
 addLog(
-  `Auto-Reconnect: ${config.utils["auto-reconnect"] ? "Enabled" : "Disabled"}`,
+  `Auto-Reconnect: ${config.utils["auto-reconnect"] ? "Enabled" : "Disabled (manual start only)"}`,
 );
-addLog("=".repeat(50));
+addLog("=" .repeat(50));
 
-createBot();
+if (config.utils["auto-reconnect"]) {
+  manager.start();
+} else {
+  // Auto-reconnect disabled: don't connect on boot; dashboard/!start can begin later.
+  addLog("[Bot] auto-reconnect disabled - use the dashboard Start button to connect");
+}
